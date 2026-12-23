@@ -1,4 +1,7 @@
 pyTelegramBotAPI
-Flask
-pymongo
+flask
 requests
+pymongo
+pandas
+openpyxl
+
