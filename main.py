@@ -1,15 +1,21 @@
 import os
-import telebot
-from telebot import types
+import io
 import math
+import time
 import logging
 import threading
-from flask import Flask
-import time
+from datetime import datetime
+
 import requests
 import pymongo
+import pandas as pd
 from bson.objectid import ObjectId
-from datetime import datetime
+from flask import Flask
+import telebot
+from telebot import types
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 
@@ -26,7 +32,6 @@ waiting_for_restore = {}
 # ==========================================
 # 🗄️ MongoDB ချိတ်ဆက်ခြင်း (Cloud Database)
 # ==========================================
-# သင့်ရဲ့ MongoDB URI ကို အောက်ပါနေရာမှာ ထည့်ပါ။
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://User:310199@cluster0.oys0fgi.mongodb.net/?appName=Cluster0")
 client = pymongo.MongoClient(MONGO_URI)
 db = client["vip_shop"]
@@ -78,7 +83,7 @@ def detect_operator(phone):
     p = ''.join(filter(str.isdigit, phone))
     if p.startswith('959'): p = '0' + p[2:]
     elif not p.startswith('0'): p = '09' + p
-        
+
     if p.startswith(('0975', '0976', '0977', '0978', '0979')): return 'ATOM'
     elif p.startswith(('099', '0995', '0996', '0997', '0998', '0999')): return 'Ooredoo'
     elif p.startswith(('096', '0966', '0967', '0968', '0969', '0965', '0964')): return 'Mytel'
@@ -90,15 +95,15 @@ def check_user_channel(user_id):
     try:
         m = bot.get_chat_member(CHANNEL_USERNAME, user_id)
         if m.status in ['member', 'administrator', 'creator']: return True
-    except Exception: 
+    except Exception:
         return True
     return False
 
 def main_menu(user_id):
     markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
     markup.add("✨ နံပါတ်လှများကြည့်မည်", "🍀 Lucky Phone ကြည့်မည်")
-    markup.add("📡 Operator အလိုက်ကြည့်မည်", "🎮 Digital Acc များ") 
-    markup.add("🔍 နံပါတ်ရှာဖွေမည်", "🛒 ကျွန်ုပ်၏ အော်ဒါများ") 
+    markup.add("📡 Operator အလိုက်ကြည့်မည်", "🎮 Digital Acc များ")
+    markup.add("🔍 နံပါတ်ရှာဖွေမည်", "🛒 ကျွန်ုပ်၏ အော်ဒါများ")
     markup.add("📞 ဆိုင်နှင့် ဆက်သွယ်ရန်")
     if user_id == ADMIN_ID: markup.add("👑 Admin Panel")
     return markup
@@ -168,16 +173,282 @@ def show_admin_panel(message):
            "📌 **Digital Acc အသစ်ထည့်ရန်:** `/addacc အမည်, ဈေးနှုန်း, Platform, AUTO/MANUAL, အချက်အလက်`\n" + \
            "📌 **Broadcast ပို့ရန်:** ဓာတ်ပုံ/စာ ကို Reply ပြန်ပြီး `/broadcast` ဟုရိုက်ပါ။\n" + \
            "📌 **ပစ္စည်းဖျက်ရန်:** `/del` | **အော်ဒါ Cancel ရန်:** `/cancel အော်ဒါနံပါတ်`"
-    
+
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
         types.InlineKeyboardButton("📦 PENDING အော်ဒါဟောင်းများ ကြည့်ရန်", callback_data="admin_view_orders"),
         types.InlineKeyboardButton("📊 အရောင်းစာရင်း (Sales Report)", callback_data="admin_sales_report"),
+        types.InlineKeyboardButton("📸 TikTok တင်ရန် Excel Catalog ထုတ်မည်", callback_data="admin_tiktok_excel"),
+        types.InlineKeyboardButton("📥 Excel Backup ထုတ်မည်", callback_data="admin_excel_backup"),
+        types.InlineKeyboardButton("📤 Excel Restore လုပ်မည်", callback_data="admin_excel_restore"),
         types.InlineKeyboardButton("🗑️ ရောင်းရန်ရှိသည့် ပစ္စည်းများဖျက်ရန်", callback_data="admin_del_list_0"),
         types.InlineKeyboardButton("⚠️ စာရင်းအားလုံး ရှင်းလင်းမည် (Reset)", callback_data="admin_reset_confirm"),
         types.InlineKeyboardButton("💾 Database အခြေအနေ", callback_data="admin_db_status")
     )
     bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="Markdown")
+
+# ==========================================
+# 📸 TIKTOK CATALOG EXCEL (သေသပ်လှပသော ဇယား)
+# ==========================================
+@bot.callback_query_handler(func=lambda call: call.data == "admin_tiktok_excel")
+def admin_tiktok_excel(call):
+    if call.from_user.id != ADMIN_ID: return
+    bot.answer_callback_query(call.id, "TikTok တင်ရန် Excel ဖန်တီးနေပါသည်...")
+
+    try:
+        items = list(db.numbers.find({
+            'status': 'AVAILABLE',
+            'num_type': {'$in': ['PRO', 'LUCKY']}
+        }).sort([('operator', 1), ('price', 1)]))
+
+        if not items:
+            bot.send_message(call.message.chat.id, "📭 ရောင်းရန်ရှိသော ဖုန်းနံပါတ် မရှိသေးပါ။")
+            return
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "VIP_Numbers"
+        ws.views.sheetView[0].showGridLines = False
+
+        # Styles
+        navy_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+        sub_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+        header_fill = PatternFill(start_color="D97706", end_color="D97706", fill_type="solid")
+        zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+        white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+
+        op_colors = {
+            "MPT": PatternFill(start_color="FEF08A", end_color="FEF08A", fill_type="solid"),     # Yellow
+            "ATOM": PatternFill(start_color="BFDBFE", end_color="BFDBFE", fill_type="solid"),    # Blue
+            "Ooredoo": PatternFill(start_color="FECACA", end_color="FECACA", fill_type="solid"), # Red
+            "Mytel": PatternFill(start_color="FED7AA", end_color="FED7AA", fill_type="solid"),   # Orange
+            "Other": PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+        }
+
+        thin_border = Border(
+            left=Side(style='thin', color='CBD5E1'),
+            right=Side(style='thin', color='CBD5E1'),
+            top=Side(style='thin', color='CBD5E1'),
+            bottom=Side(style='thin', color='CBD5E1')
+        )
+
+        # Row 1: Shop Title
+        ws.merge_cells("A1:E1")
+        ws["A1"] = "🌟 STAR MOBILE - VIP & LUCKY NUMBERS 🌟"
+        ws["A1"].font = Font(name="Calibri", size=16, bold=True, color="FACC15")
+        ws["A1"].fill = navy_fill
+        ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 38
+
+        # Row 2: Contact Info
+        ws.merge_cells("A2:E2")
+        ws["A2"] = f"📞 Telegram: @orange310199  |  📢 Channel: {CHANNEL_USERNAME}"
+        ws["A2"].font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        ws["A2"].fill = sub_fill
+        ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[2].height = 24
+
+        # Row 3: Table Headers
+        headers = ["စဉ်", "ဖုန်းနံပါတ် (Phone Number)", "Operator", "အမျိုးအစား", "ဈေးနှုန်း (Ks)"]
+        ws.row_dimensions[3].height = 28
+        for col_idx, text in enumerate(headers, start=1):
+            cell = ws.cell(row=3, column=col_idx, value=text)
+            cell.font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = thin_border
+
+        # Data Rows
+        for idx, item in enumerate(items, start=1):
+            row_num = idx + 3
+            ws.row_dimensions[row_num].height = 26
+            row_fill = zebra_fill if idx % 2 == 0 else white_fill
+
+            op = item.get('operator', 'Other')
+            ntype = "✨ VIP" if item.get('num_type') == "PRO" else "🍀 LUCKY"
+            price_str = f"{item.get('price', 0):,.0f} Ks"
+
+            vals = [idx, str(item.get('phone_number', '')), op, ntype, price_str]
+            for col_idx, val in enumerate(vals, start=1):
+                cell = ws.cell(row=row_num, column=col_idx, value=val)
+                cell.border = thin_border
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                if col_idx == 2:
+                    cell.font = Font(name="Calibri", size=13, bold=True, color="0F172A")
+                    cell.fill = row_fill
+                elif col_idx == 3:
+                    cell.font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+                    cell.fill = op_colors.get(op, row_fill)
+                elif col_idx == 5:
+                    cell.font = Font(name="Calibri", size=12, bold=True, color="B91C1C")
+                    cell.fill = row_fill
+                else:
+                    cell.font = Font(name="Calibri", size=11, color="334155")
+                    cell.fill = row_fill
+
+        # Column Widths (Mobile & TikTok Friendly)
+        ws.column_dimensions["A"].width = 7
+        ws.column_dimensions["B"].width = 24
+        ws.column_dimensions["C"].width = 13
+        ws.column_dimensions["D"].width = 14
+        ws.column_dimensions["E"].width = 17
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"StarMobile_TikTok_List_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        bot.send_document(
+            call.message.chat.id,
+            output,
+            visible_file_name=filename,
+            caption=f"📸 **TikTok တင်ရောင်းရန် Excel Catalog**\n\n📱 ရောင်းရန်ရှိသော နံပါတ်: {len(items)} ခု\n*(Excel ဖွင့်ပြီး Screenshot ရိုက်ကာ TikTok တင်နိုင်ပါပြီ)*",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"❌ TikTok Excel ဖန်တီးရာတွင် အမှားဖြစ်နေပါသည်: {e}")
+
+# ==========================================
+# 📥 EXCEL BACKUP & 📤 RESTORE
+# ==========================================
+@bot.callback_query_handler(func=lambda call: call.data == "admin_excel_backup")
+def admin_excel_backup(call):
+    if call.from_user.id != ADMIN_ID: return
+    bot.answer_callback_query(call.id, "Excel Backup ဖိုင် ပြုလုပ်နေပါသည်...")
+
+    try:
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            nums = list(db.numbers.find())
+            for n in nums:
+                n['_id'] = str(n['_id'])
+            pd.DataFrame(nums).to_excel(writer, sheet_name='Numbers', index=False)
+
+            orders = list(db.orders.find())
+            for o in orders:
+                o['_id'] = str(o['_id'])
+                if o.get('ref_id'):
+                    o['ref_id'] = str(o['ref_id'])
+                if isinstance(o.get('date'), datetime):
+                    o['date'] = o['date'].strftime('%Y-%m-%d %H:%M:%S')
+            pd.DataFrame(orders).to_excel(writer, sheet_name='Orders', index=False)
+
+            users = list(db.users.find())
+            for u in users:
+                u['_id'] = str(u['_id'])
+            pd.DataFrame(users).to_excel(writer, sheet_name='Users', index=False)
+
+            counters = list(db.counters.find())
+            pd.DataFrame(counters).to_excel(writer, sheet_name='Counters', index=False)
+
+        output.seek(0)
+        filename = f"vip_shop_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        bot.send_document(
+            call.message.chat.id,
+            output,
+            visible_file_name=filename,
+            caption=f"✅ **Excel Backup ဖိုင် အဆင်သင့်ဖြစ်ပါပြီ။**\n📅 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"❌ Backup ထုတ်ရာတွင် အမှားဖြစ်နေပါသည်: {e}")
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_excel_restore")
+def admin_excel_restore_prompt(call):
+    if call.from_user.id != ADMIN_ID: return
+    bot.answer_callback_query(call.id)
+    waiting_for_restore[ADMIN_ID] = True
+    bot.send_message(
+        call.message.chat.id,
+        "📤 **Excel Restore လုပ်ရန်**\n\nBackup ထုတ်ထားသော `.xlsx` ဖိုင်ကို ယခု Chat သို့ ပို့ပေးပါ။\n*(⚠️ လက်ရှိ Database ထဲရှိ စာရင်းဟောင်းများကို ဖျက်ပြီး Excel ထဲမှ စာရင်းများဖြင့် အစားထိုးသွားပါမည်)*\n\nမလုပ်တော့ပါက `/cancelrestore` ဟုရိုက်ပါ။",
+        parse_mode="Markdown"
+    )
+
+@bot.message_handler(commands=['cancelrestore'])
+def cancel_restore(message):
+    if message.from_user.id != ADMIN_ID: return
+    waiting_for_restore.pop(ADMIN_ID, None)
+    bot.send_message(message.chat.id, "❌ Restore လုပ်ခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။")
+
+@bot.message_handler(content_types=['document'])
+def handle_excel_restore(message):
+    if message.from_user.id != ADMIN_ID or not waiting_for_restore.get(ADMIN_ID):
+        return
+
+    if not message.document.file_name.endswith('.xlsx'):
+        bot.send_message(message.chat.id, "❌ ကျေးဇူးပြု၍ `.xlsx` Excel ဖိုင်သာ ပို့ပေးပါ။", parse_mode="Markdown")
+        return
+
+    waiting_for_restore.pop(ADMIN_ID, None)
+    bot.send_message(message.chat.id, "⏳ Excel ဖိုင်ကို စစ်ဆေးပြီး Database ထဲ ပြန်ထည့်နေပါသည်...")
+
+    try:
+        file_info = bot.get_file(message.document.file_id)
+        downloaded = bot.download_file(file_info.file_path)
+        excel_data = pd.ExcelFile(io.BytesIO(downloaded))
+
+        if 'Numbers' in excel_data.sheet_names:
+            df_num = excel_data.parse('Numbers').fillna('')
+            records = df_num.to_dict('records')
+            db.numbers.delete_many({})
+            if records:
+                for r in records:
+                    if r.get('_id'):
+                        r['_id'] = ObjectId(str(r['_id']))
+                    else:
+                        r.pop('_id', None)
+                    r['phone_number'] = str(r.get('phone_number', ''))
+                    r['price'] = float(r.get('price', 0))
+                db.numbers.insert_many(records)
+
+        if 'Orders' in excel_data.sheet_names:
+            df_ord = excel_data.parse('Orders').fillna('')
+            records = df_ord.to_dict('records')
+            db.orders.delete_many({})
+            if records:
+                for r in records:
+                    if r.get('_id'):
+                        r['_id'] = ObjectId(str(r['_id']))
+                    else:
+                        r.pop('_id', None)
+                    if r.get('ref_id'):
+                        r['ref_id'] = ObjectId(str(r['ref_id']))
+                    if r.get('date'):
+                        r['date'] = pd.to_datetime(r['date']).to_pydatetime()
+                    else:
+                        r['date'] = datetime.now()
+                    r['order_id'] = int(r.get('order_id', 0))
+                    r['user_id'] = int(r.get('user_id', 0))
+                    r['price'] = float(r.get('price', 0))
+                    r['chosen_number'] = str(r.get('chosen_number', ''))
+                db.orders.insert_many(records)
+
+        if 'Users' in excel_data.sheet_names:
+            df_usr = excel_data.parse('Users').fillna('')
+            records = df_usr.to_dict('records')
+            db.users.delete_many({})
+            if records:
+                for r in records:
+                    if r.get('_id'):
+                        r['_id'] = ObjectId(str(r['_id']))
+                    else:
+                        r.pop('_id', None)
+                    r['user_id'] = int(r.get('user_id', 0))
+                db.users.insert_many(records)
+
+        if 'Counters' in excel_data.sheet_names:
+            df_cnt = excel_data.parse('Counters').fillna('')
+            records = df_cnt.to_dict('records')
+            db.counters.delete_many({})
+            if records:
+                for r in records:
+                    r['seq'] = int(r.get('seq', 0))
+                db.counters.insert_many(records)
+
+        bot.send_message(message.chat.id, "✅ **Excel မှ Database သို့ အောင်မြင်စွာ Restore လုပ်ပြီးပါပြီ။**", parse_mode="Markdown")
+    except Exception as e:
+        bot.send_message(message.chat.id, f"❌ Restore လုပ်ရာတွင် အမှားဖြစ်နေပါသည်: {e}")
 
 @bot.callback_query_handler(func=lambda call: call.data == "admin_reset_confirm")
 def admin_reset_confirm(call):
@@ -208,15 +479,15 @@ def admin_reset_cancel(call):
 def admin_sales_report(call):
     if call.from_user.id != ADMIN_ID: return
     bot.answer_callback_query(call.id, "စာရင်း တွက်ချက်နေပါသည်...")
-    
+
     total_data = list(db.orders.aggregate([
         {'$match': {'status': 'COMPLETED'}},
         {'$group': {'_id': None, 'total_rev': {'$sum': '$price'}, 'count': {'$sum': 1}}}
     ]))
-    
+
     total_rev = total_data[0]['total_rev'] if total_data else 0
     total_orders = total_data[0]['count'] if total_data else 0
-    
+
     monthly_data = list(db.orders.aggregate([
         {'$match': {'status': 'COMPLETED'}},
         {'$group': {
@@ -226,31 +497,31 @@ def admin_sales_report(call):
         }},
         {'$sort': {'_id': -1}}
     ]))
-        
+
     text = "📊 **အရောင်းစာရင်း ချုပ် (Sales Report)**\n"
     text += "────────────────────\n"
     text += f"🏆 **စုစုပေါင်း ရောင်းရငွေ:** {total_rev:,.0f} ကျပ်\n"
     text += f"📦 **စုစုပေါင်း ရောင်းရအရေအတွက်:** {total_orders} ခု\n"
     text += "────────────────────\n\n"
     text += "📅 **လအလိုက် ရောင်းရငွေများ:**\n"
-    
+
     if not monthly_data:
         text += "မှတ်တမ်း မရှိသေးပါ။"
     else:
         for r in monthly_data:
             text += f"🔹 **{r['_id']}** : {r['total_rev']:,.0f} ကျပ် ({r['count']} ခု)\n"
-            
+
     bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda call: call.data == "admin_view_orders")
 def admin_view_orders(call):
     if call.from_user.id != ADMIN_ID: return
     orders = list(db.orders.find({'status': 'PENDING'}))
-    
+
     if not orders:
         bot.answer_callback_query(call.id, "လောလောဆယ် PENDING အော်ဒါ မရှိပါ။", show_alert=True)
         return
-    
+
     bot.answer_callback_query(call.id)
     for r in orders:
         txt = f"📦 **အော်ဒါနံပါတ်:** #ORD-{r['order_id']:03d}\n"
@@ -258,7 +529,7 @@ def admin_view_orders(call):
         txt += f"🛍 **မှာယူသည့်အရာ:** `{str(r['chosen_number'])}`\n"
         txt += f"💰 **ကျသင့်ငွေ:** {r['price']:,.0f} ကျပ်\n"
         txt += f"📍 **လိပ်စာ/အချက်အလက်:** {r.get('contact_info', '')}"
-        
+
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
             types.InlineKeyboardButton("✅ ပြီးစီးပါပြီ (Completed)", callback_data="admin_comp_ord_" + str(r['order_id'])),
@@ -270,19 +541,19 @@ def admin_view_orders(call):
 def admin_complete_order(call):
     if call.from_user.id != ADMIN_ID: return
     oid = int(call.data.split("_")[3])
-    
+
     ord_data = db.orders.find_one({'order_id': oid})
     if ord_data:
         db.orders.update_one({'order_id': oid}, {'$set': {'status': 'COMPLETED'}})
-        bot.answer_callback_query(call.id, "အော်ဒါ ပြီးစီးကြောင်း မှတ်သားလိုက်ပါပြီ。", show_alert=True)
-        
+        bot.answer_callback_query(call.id, "အော်ဒါ ပြီးစီးကြောင်း မှတ်သားလိုက်ပါပြီ။", show_alert=True)
+
         try:
             if call.message.photo:
                 bot.edit_message_caption(caption=call.message.caption + "\n\n✅ **[အော်ဒါ ပြီးစီးပါပြီ (Completed)]**", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="Markdown")
             else:
                 bot.edit_message_text(f"✅ **အော်ဒါ #ORD-{oid:03d} ကို အောင်မြင်စွာ ပို့ဆောင်ပြီးပါပြီ။**", call.message.chat.id, call.message.message_id, parse_mode="Markdown")
         except Exception: pass
-        
+
         try:
             msg = f"🎉 **ဝမ်းသာစရာ သတင်းပါခင်ဗျာ!**\n\nလူကြီးမင်း၏ အော်ဒါ #ORD-{oid:03d} (`{str(ord_data['chosen_number'])}`) ကို ဆိုင်မှ အောင်မြင်စွာ ပို့ဆောင်ပေးလိုက်ပါပြီ။\n\nအားပေးမှုကို အထူးကျေးဇူးတင်ရှိပါသည်။ 🙏"
             bot.send_message(ord_data['user_id'], msg, parse_mode="Markdown")
@@ -292,22 +563,22 @@ def admin_complete_order(call):
 def admin_cancel_order(call):
     if call.from_user.id != ADMIN_ID: return
     oid = int(call.data.split("_")[3])
-    
+
     ord_data = db.orders.find_one({'order_id': oid})
     if ord_data:
-        if ord_data.get('ref_id'): 
+        if ord_data.get('ref_id'):
             db.numbers.update_one({'_id': ObjectId(ord_data['ref_id'])}, {'$set': {'status': 'AVAILABLE'}})
-        
+
         db.orders.update_one({'order_id': oid}, {'$set': {'status': 'CANCELLED'}})
-        bot.answer_callback_query(call.id, "အော်ဒါကို ပယ်ဖျက်လိုက်ပါပြီ。", show_alert=True)
-        
+        bot.answer_callback_query(call.id, "အော်ဒါကို ပယ်ဖျက်လိုက်ပါပြီ။", show_alert=True)
+
         try:
             if call.message.photo:
                 bot.edit_message_caption(caption=call.message.caption + "\n\n❌ **[ဤအော်ဒါကို Cancel လိုက်ပါပြီ]**", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="Markdown")
             else:
                 bot.edit_message_text(f"❌ **အော်ဒါ #ORD-{oid:03d} ကို Admin မှ Cancel လိုက်ပါသည်။**", call.message.chat.id, call.message.message_id, parse_mode="Markdown")
         except Exception: pass
-        
+
         try:
             bot.send_message(ord_data['user_id'], f"⚠️ တောင်းပန်အပ်ပါသည်။\n\nသင်၏ အော်ဒါ #ORD-{oid:03d} (`{str(ord_data['chosen_number'])}`) ကို Admin မှ ပယ်ဖျက် (Cancel) လိုက်ပါသည်။")
         except Exception: pass
@@ -318,11 +589,11 @@ def admin_cancel_command(message):
     try:
         oid = int(message.text.replace("/cancel", "").strip())
         ord_data = db.orders.find_one({'order_id': oid, 'status': 'PENDING'})
-        
+
         if ord_data:
-            if ord_data.get('ref_id'): 
+            if ord_data.get('ref_id'):
                 db.numbers.update_one({'_id': ObjectId(ord_data['ref_id'])}, {'$set': {'status': 'AVAILABLE'}})
-            
+
             db.orders.update_one({'order_id': oid}, {'$set': {'status': 'CANCELLED'}})
             bot.send_message(message.chat.id, f"✅ အော်ဒါ #ORD-{oid:03d} ကို အောင်မြင်စွာ Cancel လုပ်လိုက်ပါပြီ။")
             try:
@@ -339,22 +610,22 @@ def show_delete_list(chat_id, page, is_edit=False, message_id=None):
         if is_edit: bot.edit_message_text("📭 ရောင်းရန် ပစ္စည်း မရှိသေးပါ။", chat_id, message_id)
         else: bot.send_message(chat_id, "📭 ရောင်းရန် ပစ္စည်း မရှိသေးပါ။")
         return
-        
+
     tpages = math.ceil(tot / ITEMS_PER_PAGE)
     if page >= tpages: page = tpages - 1
     if page < 0: page = 0
-        
+
     rows = list(db.numbers.find({'status': 'AVAILABLE'}).sort('_id', -1).skip(page * ITEMS_PER_PAGE).limit(ITEMS_PER_PAGE))
-    
+
     markup = types.InlineKeyboardMarkup(row_width=1)
     for r in rows:
         markup.add(types.InlineKeyboardButton(f"🗑 {r['phone_number']} ({r['price']:,.0f} Ks) [{r.get('num_type','')}]", callback_data=f"admin_del_item_{str(r['_id'])}_{page}"))
-        
+
     nav = []
     if page > 0: nav.append(types.InlineKeyboardButton("⬅️ ရှေ့သို့", callback_data=f"admin_del_list_{page-1}"))
     if page < tpages - 1: nav.append(types.InlineKeyboardButton("နောက်သို့ ➡️", callback_data=f"admin_del_list_{page+1}"))
     if nav: markup.row(*nav)
-    
+
     title = f"🗑️ **ပစ္စည်းများ ဖျက်ရန်** ({page+1}/{tpages})\n\n*(ဖျက်လိုသော ပစ္စည်းကို နှိပ်ပါ)*"
     try:
         if is_edit: bot.edit_message_text(title, chat_id, message_id, reply_markup=markup, parse_mode="Markdown")
@@ -372,7 +643,7 @@ def admin_delete_item_action(call):
     if call.from_user.id != ADMIN_ID: return
     parts = call.data.split("_")
     nid, page = parts[3], int(parts[4])
-    
+
     num = db.numbers.find_one({'_id': ObjectId(nid)})
     if num:
         db.numbers.delete_one({'_id': ObjectId(nid)})
@@ -388,12 +659,12 @@ def admin_delete_by_name(message):
     if not item_name:
         show_delete_list(message.chat.id, 0, is_edit=False)
         return
-        
+
     num = db.numbers.find_one({'phone_number': item_name, 'status': 'AVAILABLE'})
     if not num:
         bot.send_message(message.chat.id, f"❌ ရောင်းရန်စာရင်းထဲတွင် '{item_name}' ကို မတွေ့ပါ။")
         return
-        
+
     db.numbers.delete_one({'phone_number': item_name, 'status': 'AVAILABLE'})
     bot.send_message(message.chat.id, f"✅ '{item_name}' ကို အောင်မြင်စွာ ဖျက်လိုက်ပါပြီ။")
 
@@ -401,23 +672,23 @@ def admin_delete_by_name(message):
 def callback_admin_backup(call):
     if call.from_user.id != ADMIN_ID: return
     bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, "✅ **Database Status**\n\nယခုအခါ MongoDB Cloud (Atlas) ကို ပြောင်းလဲအသုံးပြုထားသောကြောင့် Data ပျက်စီးမည်ကို စိုးရိမ်ရန်မလိုတော့ပါ။ Backup ကို Cloud ပေါ်တွင် အလိုအလျောက် သိမ်းဆည်းပေးထားပါသည်။", parse_mode="Markdown")
+    bot.send_message(call.message.chat.id, "✅ **Database Status**\n\nMongoDB Cloud (Atlas) ကို ချိတ်ဆက်အသုံးပြုထားပါသည်။ Excel Backup/Restore ကိုလည်း Admin Panel မှတစ်ဆင့် အချိန်မရွေး ပြုလုပ်နိုင်ပါသည်။", parse_mode="Markdown")
 
 @bot.message_handler(commands=['broadcast'])
 def admin_broadcast(message):
     if message.from_user.id != ADMIN_ID: return
-    
+
     if message.reply_to_message:
         bot.send_message(message.chat.id, "⏳ Broadcast ပို့နေပါသည် ခဏစောင့်ပါ...")
         succ = broadcast_to_users(original_message=message.reply_to_message)
         bot.send_message(message.chat.id, f"✅ လူ {succ} ဦးထံ အောင်မြင်စွာ ပို့ပြီးပါပြီ။")
         return
-        
+
     txt = message.text.replace("/broadcast", "").strip()
     if not txt:
         bot.send_message(message.chat.id, "❌ ဥပမာ - စာရေးပြီးပို့လိုလျှင် `/broadcast မင်္ဂလာပါ` ဟုရိုက်ပါ။ (သို့မဟုတ်) ဓာတ်ပုံကို Reply ပြန်ပြီး `/broadcast` ဟုရိုက်ပါ။", parse_mode="Markdown")
         return
-        
+
     bot.send_message(message.chat.id, "⏳ Broadcast ပို့နေပါသည် ခဏစောင့်ပါ...")
     succ = broadcast_to_users(text=txt)
     bot.send_message(message.chat.id, f"✅ လူ {succ} ဦးထံ အောင်မြင်စွာ ပို့ပြီးပါပြီ။")
@@ -434,7 +705,7 @@ def admin_add_number(message):
         price = float(parts[1].strip())
         ntype = parts[2].strip().upper()
         op = detect_operator(phone)
-        
+
         db.numbers.insert_one({
             'phone_number': phone,
             'operator': op,
@@ -443,12 +714,12 @@ def admin_add_number(message):
             'status': 'AVAILABLE',
             'digital_info': ''
         })
-            
+
         bot.send_message(message.chat.id, f"✅ ဖုန်းနံပါတ် {phone} ({op}) ထည့်ပြီးပါပြီ။ 📢 User အားလုံးနှင့် Channel သို့ အကြောင်းကြားစာ Auto ပို့ပေးနေပါသည်။")
-        
+
         alert_msg = f"🌟 **ပစ္စည်းအသစ် ရောက်ရှိပါပြီ** 🌟\n\n📱 **နံပါတ်:** `{phone}`\n📡 **Operator:** {op}\n💰 **ဈေးနှုန်း:** {price:,.0f} ကျပ်\n✨ **အမျိုးအစား:** {ntype}\n\n👉 ယခုပဲ Bot ထဲတွင် ဝင်ရောက်ဝယ်ယူနိုင်ပါပြီ။"
         broadcast_to_users(text=alert_msg)
-        
+
         try:
             bot_info = bot.get_me()
             channel_markup = types.InlineKeyboardMarkup()
@@ -456,7 +727,7 @@ def admin_add_number(message):
             bot.send_message(CHANNEL_USERNAME, alert_msg, reply_markup=channel_markup, parse_mode="Markdown")
         except Exception as e:
             bot.send_message(message.chat.id, f"⚠️ Channel သို့ Post တင်ရာတွင် အမှားဖြစ်နေပါသည် (Bot ကို Channel Admin ပေးထားရန်လိုပါသည်): {e}")
-        
+
     except Exception as e:
         bot.send_message(message.chat.id, "❌ Error: " + str(e))
 
@@ -466,16 +737,16 @@ def admin_add_acc(message):
     try:
         content = message.text.replace("/addacc", "").strip()
         parts = [p.strip() for p in content.split(',')]
-        
+
         if len(parts) < 4:
             bot.send_message(message.chat.id, "❌ ပုံစံမှားနေပါသည်။\n\n📌 **AUTO:**\n`/addacc အမည်, ဈေးနှုန်း, Platform, AUTO, အချက်အလက်`\n\n📌 **MANUAL:**\n`/addacc အမည်, ဈေးနှုန်း, Platform, MANUAL`", parse_mode="Markdown")
             return
-        
+
         acc_name = parts[0]
         price = float(parts[1])
         platform = parts[2]
         mode = parts[3].upper()
-        
+
         digital_info = ""
         if mode == "AUTO":
             if len(parts) < 5:
@@ -485,7 +756,7 @@ def admin_add_acc(message):
             ntype = "DIGITAL_AUTO"
         else:
             ntype = "DIGITAL_MANUAL"
-            
+
         db.numbers.insert_one({
             'phone_number': acc_name,
             'operator': platform,
@@ -494,12 +765,12 @@ def admin_add_acc(message):
             'status': 'AVAILABLE',
             'digital_info': digital_info
         })
-            
+
         bot.send_message(message.chat.id, f"✅ Digital Acc ('{acc_name}' - {mode}) အောင်မြင်စွာ ထည့်သွင်းပြီးပါပြီ။ 📢 User များနှင့် Channel သို့ Auto ပို့နေပါသည်။")
-        
+
         alert_msg = f"🎮 **Digital Account အသစ် ရောက်ရှိပါပြီ** 🎮\n\n📌 **အမည်:** {acc_name}\n🌐 **Platform:** {platform}\n💰 **ဈေးနှုန်း:** {price:,.0f} ကျပ်\n\n👉 ယခုပဲ Bot ထဲတွင် ဝင်ရောက်ဝယ်ယူနိုင်ပါပြီ။"
         broadcast_to_users(text=alert_msg)
-        
+
         try:
             bot_info = bot.get_me()
             channel_markup = types.InlineKeyboardMarkup()
@@ -507,7 +778,7 @@ def admin_add_acc(message):
             bot.send_message(CHANNEL_USERNAME, alert_msg, reply_markup=channel_markup, parse_mode="Markdown")
         except Exception as e:
             bot.send_message(message.chat.id, f"⚠️ Channel သို့ Post တင်ရာတွင် အမှားဖြစ်နေပါသည်: {e}")
-        
+
     except Exception as e:
         bot.send_message(message.chat.id, "❌ Error: " + str(e))
 
@@ -525,20 +796,20 @@ def perform_search(message):
     if query in ["✨ နံပါတ်လှများကြည့်မည်", "🍀 Lucky Phone ကြည့်မည်", "📡 Operator အလိုက်ကြည့်မည်", "🎮 Digital Acc များ", "📞 ဆိုင်နှင့် ဆက်သွယ်ရန်"]:
         bot.send_message(message.chat.id, "ရှာဖွေခြင်း ပယ်ဖျက်လိုက်ပါသည်။")
         return
-        
+
     rows = list(db.numbers.find({
         'status': 'AVAILABLE',
         'phone_number': {'$regex': query, '$options': 'i'}
     }).limit(16))
-        
+
     if not rows:
         bot.send_message(message.chat.id, f"❌ '{query}' နှင့် ကိုက်ညီသော နံပါတ် မတွေ့ရှိပါ။", reply_markup=main_menu(message.from_user.id))
         return
-        
+
     markup = types.InlineKeyboardMarkup(row_width=1)
     for r in rows[:15]:
         markup.add(types.InlineKeyboardButton(f"{r['phone_number']} - {r['price']:,.0f} ကျပ်", callback_data="selectitem_" + str(r['_id'])))
-        
+
     text = f"🔍 **ရှာဖွေမှုရလဒ်:** '{query}' နှင့် ကိုက်ညီသော နံပါတ် အချို့ တွေ့ရှိပါသည်။"
     bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="Markdown")
 
@@ -547,16 +818,16 @@ def perform_search(message):
 def my_order_history(message):
     uid = message.from_user.id
     rows = list(db.orders.find({'user_id': uid}).sort('_id', -1).limit(5))
-        
+
     if not rows:
         bot.send_message(message.chat.id, "📭 လူကြီးမင်း ဝယ်ယူထားသော မှတ်တမ်း မရှိသေးပါ။")
         return
-        
+
     text = "🛒 **လူကြီးမင်း၏ နောက်ဆုံး ဝယ်ယူမှုများ:**\n\n"
     for r in rows:
         status_mm = "✅ ပြီးစီး" if r['status'] == "COMPLETED" else ("❌ ပယ်ဖျက်" if r['status'] == "CANCELLED" else "⏳ စောင့်ဆိုင်းဆဲ")
         text += f"📦 #ORD-{r['order_id']:03d}\n🛍 **ပစ္စည်း:** `{r['chosen_number']}`\n💰 **ကျသင့်ငွေ:** {r['price']:,.0f} ကျပ်\n📊 **အခြေအနေ:** {status_mm}\n📅 {r['date'].strftime('%Y-%m-%d')}\n────────────────\n"
-        
+
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text == "📞 ဆိုင်နှင့် ဆက်သွယ်ရန်")
@@ -596,18 +867,18 @@ def send_paginated_digital(chat_id, page, is_edit=False, message_id=None):
     ]
     auto_items = list(db.numbers.aggregate(auto_pipeline))
     manual_items = list(db.numbers.find({'num_type': 'DIGITAL_MANUAL', 'status': 'AVAILABLE'}))
-    
+
     combined = []
     for a in auto_items:
         combined.append({'id': str(a['item_id']), 'name': a['_id'], 'operator': a['operator'], 'price': a['price'], 'stock': a['stock']})
     for m in manual_items:
         combined.append({'id': str(m['_id']), 'name': m['phone_number'], 'operator': m['operator'], 'price': m['price'], 'stock': 1})
-        
+
     if not combined:
         if is_edit: bot.edit_message_text("📭 စာရင်း မရှိသေးပါ။", chat_id, message_id)
         else: bot.send_message(chat_id, "📭 စာရင်း မရှိသေးပါ။")
         return
-        
+
     combined.sort(key=lambda x: x['price'])
     tpages = math.ceil(len(combined) / ITEMS_PER_PAGE)
     paged_rows = combined[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]
@@ -640,17 +911,18 @@ def send_paginated_numbers(chat_id, n_type, page, is_edit=False, message_id=None
             'item_id': {'$first': '$_id'},
             'price': {'$max': '$price'}
         }},
-        {'$sort': {'price': 1}},         {'$skip': page * ITEMS_PER_PAGE},
+        {'$sort': {'price': 1}},
+        {'$skip': page * ITEMS_PER_PAGE},
         {'$limit': ITEMS_PER_PAGE}
     ]
     rows = list(db.numbers.aggregate(pipeline))
     tot = len(db.numbers.distinct('phone_number', {'num_type': n_type, 'status': 'AVAILABLE'}))
-    
+
     if tot == 0:
         if is_edit: bot.edit_message_text("📭 စာရင်း မရှိသေးပါ။", chat_id, message_id)
         else: bot.send_message(chat_id, "📭 စာရင်း မရှိသေးပါ။")
         return
-        
+
     tpages = math.ceil(tot / ITEMS_PER_PAGE)
     markup = types.InlineKeyboardMarkup(row_width=1)
     for r in rows:
@@ -663,7 +935,7 @@ def send_paginated_numbers(chat_id, n_type, page, is_edit=False, message_id=None
 
     title_prefix = "✨ နံပါတ်လှများ" if n_type == "PRO" else "🍀 Lucky Phone"
     title = f"{title_prefix} ({page+1}/{tpages})"
-    
+
     if is_edit: bot.edit_message_text(title, chat_id, message_id, reply_markup=markup)
     else: bot.send_message(chat_id, title, reply_markup=markup)
 
@@ -676,25 +948,30 @@ def handle_pagination(call):
 @require_channel_join
 def show_operators(message):
     markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(types.InlineKeyboardButton("MPT", callback_data="op_MPT"), types.InlineKeyboardButton("ATOM", callback_data="op_ATOM"),
-               types.InlineKeyboardButton("Ooredoo", callback_data="op_Ooredoo"), types.InlineKeyboardButton("Mytel", callback_data="op_Mytel"))
+    markup.add(
+        types.InlineKeyboardButton("MPT", callback_data="op_MPT"),
+        types.InlineKeyboardButton("ATOM", callback_data="op_ATOM"),
+        types.InlineKeyboardButton("Ooredoo", callback_data="op_Ooredoo"),
+        types.InlineKeyboardButton("Mytel", callback_data="op_Mytel")
+    )
     bot.send_message(message.chat.id, "Operator ရွေးပါ -", reply_markup=markup)
 
 def send_paginated_operators(chat_id, op, page, is_edit=False, message_id=None):
     pipeline = [
         {'$match': {'operator': op, 'status': 'AVAILABLE'}},
         {'$group': {'_id': '$phone_number', 'item_id': {'$first': '$_id'}, 'price': {'$max': '$price'}}},
-        {'$sort': {'price': 1}},         {'$skip': page * ITEMS_PER_PAGE},
+        {'$sort': {'price': 1}},
+        {'$skip': page * ITEMS_PER_PAGE},
         {'$limit': ITEMS_PER_PAGE}
     ]
     rows = list(db.numbers.aggregate(pipeline))
     tot = len(db.numbers.distinct('phone_number', {'operator': op, 'status': 'AVAILABLE'}))
-    
+
     if tot == 0:
         if is_edit: bot.edit_message_text("📭 စာရင်း မရှိသေးပါ။", chat_id, message_id)
         else: bot.send_message(chat_id, "📭 စာရင်း မရှိသေးပါ။")
         return
-            
+
     tpages = math.ceil(tot / ITEMS_PER_PAGE)
     markup = types.InlineKeyboardMarkup(row_width=1)
     for r in rows:
@@ -723,13 +1000,13 @@ def handle_op_pagination(call):
 def process_buy(call):
     bot.answer_callback_query(call.id)
     nid_str = call.data.split("_")[1]
-    
+
     item = db.numbers.find_one({'_id': ObjectId(nid_str)})
-        
+
     if not item or (item['status'] == 'SOLD' and item['num_type'] not in ['DIGITAL_AUTO', 'DIGITAL_MANUAL']):
         bot.send_message(call.message.chat.id, "⚠️ ဤပစ္စည်း မရှိတော့ပါ။")
         return
-        
+
     if item['num_type'] == 'DIGITAL_AUTO':
         actual_item = db.numbers.find_one({'phone_number': item['phone_number'], 'num_type': 'DIGITAL_AUTO', 'status': 'AVAILABLE'})
         if not actual_item:
@@ -741,10 +1018,10 @@ def process_buy(call):
     else:
         phone_txt = item['phone_number']
         price = item['price']
-        
+
     ntype = item['num_type']
     markup = types.InlineKeyboardMarkup(row_width=1)
-    
+
     if ntype == "DIGITAL_AUTO":
         markup.add(
             types.InlineKeyboardButton("📤 SS ပို့မည်", callback_data="prompt_digi_ss_" + nid_str),
@@ -753,8 +1030,8 @@ def process_buy(call):
         txt = f"🎮 **ရွေးချယ်ထားသော အကောင့်:** {phone_txt}\n💰 **ကျသင့်ငွေ:** {price:,.0f} ကျပ်\n\n" \
               f"💳 **ငွေလွှဲရန်:**\nWave: `09 792 654 163` (Si Thu Aung)\nKpay: `09 79 50 96 484` (Si Thu Aung)"
         try: bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        except: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
-        
+        except Exception: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
+
     elif ntype == "DIGITAL_MANUAL":
         markup.add(
             types.InlineKeyboardButton("✅ သေချာပါသည် ဝယ်ယူမည်", callback_data="confdigi_manual_" + nid_str),
@@ -762,8 +1039,8 @@ def process_buy(call):
         )
         txt = f"🎮 **ရွေးချယ်ထားသော အကောင့်:** {phone_txt}\n💰 **ကျသင့်ငွေ:** {price:,.0f} ကျပ်\n\n⚠️ Admin ကိုယ်တိုင် ဆောင်ရွက်ပေးရမည့် အမျိုးအစား ဖြစ်ပါသည်။"
         try: bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        except: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
-        
+        except Exception: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
+
     else:
         markup.add(
             types.InlineKeyboardButton("❌ မဝယ်တော့ပါ", callback_data="cancel_buy_" + nid_str),
@@ -772,13 +1049,13 @@ def process_buy(call):
         txt = f"🎯 ရွေးချယ်ထားသောပစ္စည်း: {phone_txt}\n💰 ဈေးနှုန်း: {price:,.0f} ကျပ်\n\n" \
               f"⚠️ **Deli ခ 4,000 ကို ကြိုတင်လွှဲပေးရမည် ဖြစ်ပါသည်။**"
         try: bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        except: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
+        except Exception: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("confirm_buy_phone_"))
 def confirm_buy_phone_action(call):
     bot.answer_callback_query(call.id)
     nid = call.data.split("_")[3]
-    msg = bot.send_message(call.message.chat.id, "📝 ကျေးဇူးပြု၍ သင့်၏ **နာမည်၊ ဖုန်းနံပါတ်၊ နှင့် လိပ်စာ** အတိအကျကို ရိုက်ထည့်ပေးပါ -")
+    msg = bot.send_message(call.message.chat.id, "📝 ကျေးဇူးပြု၍ သင့်၏ **နာမည်၊ ဖုန်းနံပါတ်၊ နှင့် လိပ်စာ** အတိအကျကို ရိုက်ထည့်ပေးပါ -", parse_mode="Markdown")
     bot.register_next_step_handler(msg, receive_delivery_address, nid)
 
 def receive_delivery_address(message, nid):
@@ -787,12 +1064,12 @@ def receive_delivery_address(message, nid):
         return
     uid = message.from_user.id
     pending_order_address[uid] = message.text
-    
+
     txt = f"💳 **ငွေလွှဲရန် အချက်အလက်များ:**\n\n" \
           f"Wave: `09 792 654 163` (Si Thu Aung)\n" \
           f"Kpay: `09 79 50 96 484` (Si Thu Aung)\n\n" \
           f"ကျေးဇူးပြု၍ ငွေလွှဲပြီးပါက အောက်ပါခလုတ်ကို နှိပ်၍ Screenshot (SS) ပုံ ပို့ပေးပါ။"
-          
+
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("📤 SS ပို့မည်", callback_data="send_order_ss_" + nid))
     bot.send_message(message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
@@ -801,7 +1078,7 @@ def receive_delivery_address(message, nid):
 def send_order_ss_prompt(call):
     bot.answer_callback_query(call.id)
     nid = call.data.split("_")[3]
-    msg = bot.send_message(call.message.chat.id, "🖼️ ကျေးဇူးပြု၍ ငွေလွှဲထားသော **Screenshot (SS) ပုံ** ကို ပို့ပေးပါ။")
+    msg = bot.send_message(call.message.chat.id, "🖼️ ကျေးဇူးပြု၍ ငွေလွှဲထားသော **Screenshot (SS) ပုံ** ကို ပို့ပေးပါ။", parse_mode="Markdown")
     bot.register_next_step_handler(msg, receive_regular_order_ss, nid)
 
 def receive_regular_order_ss(message, nid):
@@ -809,33 +1086,33 @@ def receive_regular_order_ss(message, nid):
         msg = bot.send_message(message.chat.id, "❌ ကျေးဇူးပြု၍ ပုံ (Photo) သာ ပို့ပေးပါ။ ထပ်မံပို့ပေးပါ:")
         bot.register_next_step_handler(msg, receive_regular_order_ss, nid)
         return
-        
+
     photo_id = message.photo[-1].file_id
     uid = message.from_user.id
     fname = message.from_user.first_name
     address = pending_order_address.get(uid, "လိပ်စာ မပါရှိပါ")
-    
+
     item = db.numbers.find_one({'_id': ObjectId(nid)})
     if not item:
         bot.send_message(message.chat.id, "❌ ဤပစ္စည်း မရှိတော့ပါ။")
         return
-        
+
     phone = item['phone_number']
     price = item['price']
-        
+
     db.numbers.update_one({'_id': ObjectId(nid)}, {'$set': {'status': 'SOLD'}})
     oid = get_next_order_id()
-    
+
     db.orders.insert_one({
         'order_id': oid, 'user_id': uid, 'customer_name': fname, 'chosen_number': phone,
         'price': price, 'contact_info': address, 'ref_id': ObjectId(nid),
         'status': 'PENDING', 'date': datetime.now()
     })
-        
+
     success_txt = f"✅ **အော်ဒါတင်ခြင်း အောင်မြင်ပါသည်။** (#ORD-{oid:03d})\n\n" \
                   f"💬 ကျေးဇူးတင်ပါသည်။ Admin မှ စစ်ဆေးပြီး အမြန်ဆုံး ပို့ဆောင်ပေးပါမည်။"
     bot.send_message(message.chat.id, success_txt, parse_mode="Markdown")
-    
+
     try:
         user_link = f"[{fname}](tg://user?id={uid})"
         admin_msg = f"🔔 **အော်ဒါသစ်:** #ORD-{oid:03d}\n👤 ဝယ်သူ: {user_link}\n🛍 မှာယူသည့်အရာ: {phone}\n💰 ဈေးနှုန်း: {price:,.0f} ကျပ်\n📍 လိပ်စာ: {address}"
@@ -853,25 +1130,25 @@ def confirm_digital_manual_buy(call):
     nid = call.data.split("_")[2]
     uid = call.from_user.id
     fname = call.from_user.first_name
-    
+
     item = db.numbers.find_one({'_id': ObjectId(nid)})
     if not item: return
     phone = item['phone_number']
     price = item['price']
-        
+
     oid = get_next_order_id()
     db.orders.insert_one({
         'order_id': oid, 'user_id': uid, 'customer_name': fname, 'chosen_number': phone,
         'price': price, 'contact_info': "Digital Manual", 'ref_id': ObjectId(nid),
         'status': 'PENDING', 'date': datetime.now()
     })
-        
+
     txt = f"✅ **အော်ဒါ ရွေးချယ်မှု အောင်မြင်ပါသည်။** (#ORD-{oid:03d})\n\n" \
           f"🎮 **အကောင့်/ပစ္စည်း:** {phone}\n💰 **ကျသင့်ငွေ:** {price:,.0f} ကျပ်\n\n" \
           f"💬 **ငွေပေးချေရန်နှင့် ဝန်ဆောင်မှုရယူရန်အတွက် -**\nကျေးဇူးပြု၍ Admin 👉 @orange310199 သို့ ငွေလွှဲ SS နှင့်အတူ ယခုပဲ Message သွားပို့ပေးပါခင်ဗျာ။"
-    
+
     bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, parse_mode="Markdown")
-    
+
     try:
         user_link = f"[{fname}](tg://user?id={uid})"
         admin_msg = f"🔔 **Digital (MANUAL) အော်ဒါသစ်:** #ORD-{oid:03d}\n👤 ဝယ်သူ: {user_link}\n🛍 မှာယူသည့်အရာ: {phone}\n💰 ဈေးနှုန်း: {price:,.0f} ကျပ်"
@@ -895,25 +1172,25 @@ def receive_digi_order_ss(message, nid):
         msg = bot.send_message(message.chat.id, "❌ ကျေးဇူးပြု၍ ပုံ (Photo) သာ ပို့ပေးပါ။ ကျေးဇူးပြု၍ SS ပုံကို ထပ်မံပို့ပေးပါ:")
         bot.register_next_step_handler(msg, receive_digi_order_ss, nid)
         return
-        
+
     photo_id = message.photo[-1].file_id
     uid = message.from_user.id
     fname = message.from_user.first_name
-    
+
     item = db.numbers.find_one({'_id': ObjectId(nid)})
     if not item:
         bot.send_message(message.chat.id, "❌ ဤပစ္စည်း မရှိတော့ပါ။")
         return
-        
+
     user_link = f"[{fname}](tg://user?id={uid})"
     admin_txt = f"🎮 **Digital အော်ဒါ (ငွေလွှဲ SS ပို့ထားသည်)**\n\n👤 ဝယ်သူ: {user_link}\n🆔 User ID: `{uid}`\n🛍 အကောင့်: {item['phone_number']}\n💰 ဈေးနှုန်း: {item['price']:,.0f} ကျပ်"
-    
+
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
         types.InlineKeyboardButton("✅ ခွင့်ပြုသည်", callback_data=f"admin_app_digi_{nid}_{uid}"),
         types.InlineKeyboardButton("❌ ပယ်မည်", callback_data=f"admin_rej_digi_{nid}_{uid}")
     )
-    
+
     try:
         bot.send_photo(ADMIN_ID, photo_id, caption=admin_txt, reply_markup=markup, parse_mode="Markdown")
         bot.send_message(message.chat.id, "✅ ငွေလွှဲပြေစာ ပို့ခြင်း အောင်မြင်ပါသည်။ Admin မှ စစ်ဆေးပြီးပါက အကောင့်အချက်အလက်ကို ပို့ပေးပါမည်။")
@@ -926,12 +1203,12 @@ def admin_approve_digital_order(call):
     parts = call.data.split("_")
     nid = parts[3]
     user_id = int(parts[4])
-    
+
     item = db.numbers.find_one({'_id': ObjectId(nid)})
     if not item:
         bot.answer_callback_query(call.id, "ပစ္စည်း မရှိတော့ပါ။", show_alert=True)
         return
-        
+
     db.numbers.update_one({'_id': ObjectId(nid)}, {'$set': {'status': 'SOLD'}})
     oid = get_next_order_id()
     db.orders.insert_one({
@@ -940,10 +1217,10 @@ def admin_approve_digital_order(call):
         'contact_info': "Digital Auto Delivery", 'ref_id': ObjectId(nid),
         'status': 'COMPLETED', 'date': datetime.now()
     })
-        
+
     bot.answer_callback_query(call.id, "အော်ဒါကို ခွင့်ပြုပြီး အကောင့်ပို့လိုက်ပါပြီ။")
     bot.edit_message_caption(caption=call.message.caption + "\n\n✅ **[ခွင့်ပြုပြီး အကောင့်ပို့ပြီးပါပြီ]**", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="Markdown")
-    
+
     try:
         txt = f"🎉 **ဝယ်ယူမှု အောင်မြင်ပါသည်။** (#ORD-{oid:03d})\n\n" \
               f"🎮 **အကောင့်:** {item['phone_number']}\n" \
@@ -956,10 +1233,10 @@ def admin_approve_digital_order(call):
 def admin_reject_digital_order(call):
     if call.from_user.id != ADMIN_ID: return
     user_id = int(call.data.split("_")[4])
-    
+
     bot.answer_callback_query(call.id, "အော်ဒါကို ပယ်ချလိုက်ပါပြီ။")
     bot.edit_message_caption(caption=call.message.caption + "\n\n❌ **[ပယ်ချလိုက်ပါပြီ]**", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="Markdown")
-    
+
     try:
         bot.send_message(user_id, "⚠️ တောင်းပန်ပါတယ်၊ သင်တင်ပြလာသော ငွေလွှဲပြေစာ (SS) မမှန်ကန်ပါသဖြင့် အော်ဒါကို ပယ်ချလိုက်ပါသည်။")
     except Exception: pass
@@ -968,7 +1245,7 @@ def admin_reject_digital_order(call):
 def user_cancel_buy(call):
     bot.answer_callback_query(call.id)
     bot.clear_step_handler_by_chat_id(call.message.chat.id)
-    
+
     nid_str = call.data.replace("cancel_buy_", "")
     try:
         item = db.numbers.find_one({'_id': ObjectId(nid_str)})
@@ -984,15 +1261,13 @@ def user_cancel_buy(call):
             else:
                 send_paginated_operators(call.message.chat.id, op, 0, is_edit=True, message_id=call.message.message_id)
                 return
-    except:
+    except Exception:
         pass
-                    
+
     bot.edit_message_text("ဝယ်ယူမှုကို ပယ်ဖျက်လိုက်ပါပြီ။", call.message.chat.id, call.message.message_id)
     bot.send_message(call.message.chat.id, "✨ *VIP Shop Bot မှ ကြိုဆိုပါတယ်။*", reply_markup=main_menu(call.from_user.id), parse_mode="Markdown")
 
 # 🚀 Bot စတင် Run ရန်
 print("Bot is running...")
 if __name__ == "__main__":
-    # ရုတ်တရက်ရပ်သွားခြင်းကိုကာကွယ်ရန် infinity_polling ကိုပြောင်းသုံးထားပါသည်
     bot.infinity_polling(timeout=10, long_polling_timeout=5)
-
